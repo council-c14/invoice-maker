@@ -109,6 +109,8 @@ label.f{display:flex;flex-direction:column;gap:5px;font-size:12px;font-weight:50
 label.f textarea,textarea.inp{height:auto;padding:8px 10px;resize:vertical;min-height:72px}
 .inp:focus,label.f :is(input,select,textarea):focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-weak)}
 .hint{font-weight:400;color:var(--muted);font-size:12px}
+.link-btn{border:0;background:none;padding:0;font:inherit;font-size:12px;font-weight:500;color:var(--accent);cursor:pointer}
+.link-btn:hover{text-decoration:underline}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
 .grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
@@ -710,8 +712,8 @@ const isOpen = d => d.type === 'invoice' && ['sent', 'partial', 'overdue'].inclu
 const isBilled = d => d.type === 'invoice' && !['draft', 'void'].includes(d.status);
 
 // ponytail: next number is max+1 on this device; two people creating at the same second can collide (Save warns).
-function nextNumber(type) {
-  const prefix = type === 'quote' ? S().quotePrefix : S().invoicePrefix;
+const prefixKey = type => (type === 'quote' ? 'quotePrefix' : 'invoicePrefix');
+function nextNumber(type, prefix = S()[prefixKey(type)]) {
   const max = db.docs.filter(d => d.type === type && String(d.number).startsWith(prefix))
     .reduce((m, d) => Math.max(m, +(String(d.number).slice(prefix.length).match(/\d+$/) || [0])[0]), 0);
   return prefix + String(max + 1).padStart(4, '0');
@@ -1203,7 +1205,7 @@ function vEdit(id, type, customerId) {
         <div class="card"><div class="card-body">
           <div class="grid3">
             <label class="f span2">Customer<select data-f="customerId" id="cust-sel">${customerOptions()}</select></label>
-            <label class="f">${label} number<input data-f="number" value="${esc(draft.number)}"></label>
+            <div class="f"><span style="display:flex;justify-content:space-between;gap:8px;font-size:12px;font-weight:500;color:var(--ink-2)">${label} number<button type="button" class="link-btn" data-act="edit-prefix">Change prefix</button></span><input class="inp" data-f="number" id="doc-number" value="${esc(draft.number)}" style="margin-top:5px"></div>
             <label class="f">Issue date<input type="date" data-f="date" value="${draft.date}"></label>
             <label class="f">${draft.type === 'quote' ? 'Valid until' : 'Due date'}<input type="date" data-f="due" value="${draft.due}"></label>
             <label class="f">Reference / PO <span class="hint">Optional</span><input data-f="ref" value="${esc(draft.ref)}"></label>
@@ -1629,9 +1631,9 @@ function vSettings() {
         <label class="f">Default tax rate %<input name="taxRate" type="number" step="0.01" min="0" value="${v('taxRate')}"></label>
       </div></div>
       <div class="card"><div class="card-head"><h2>Numbering &amp; terms</h2></div><div class="card-body grid4">
-        <label class="f">Invoice prefix<input name="invoicePrefix" value="${v('invoicePrefix')}"></label>
+        <label class="f">Invoice prefix<input name="invoicePrefix" maxlength="20" value="${v('invoicePrefix')}"><span class="hint" data-preview="invoice">Next: ${esc(nextNumber('invoice'))}</span></label>
         <label class="f">Payment terms (days)<input name="dueDays" type="number" min="0" value="${v('dueDays')}"></label>
-        <label class="f">Quotation prefix<input name="quotePrefix" value="${v('quotePrefix')}"></label>
+        <label class="f">Quotation prefix<input name="quotePrefix" maxlength="20" value="${v('quotePrefix')}"><span class="hint" data-preview="quote">Next: ${esc(nextNumber('quote'))}</span></label>
         <label class="f">Quotes valid for (days)<input name="validDays" type="number" min="0" value="${v('validDays')}"></label>
       </div></div>
       <div class="card"><div class="card-head"><h2>Defaults on new documents</h2></div><div class="card-body grid2">
@@ -1652,6 +1654,8 @@ function vSettings() {
     r.onload = () => { images[key] = r.result; preview(key); dirty = true; };
     r.readAsDataURL(f);
   };
+  for (const type of ['invoice', 'quote'])
+    $(`[name=${prefixKey(type)}]`).addEventListener('input', e => { $(`[data-preview=${type}]`).textContent = 'Next: ' + nextNumber(type, e.target.value.trim()); });
   $('#restore').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) restoreBackup(f); };
   $('#settings').oninput = () => (dirty = true);
   vSettings.images = () => images;
@@ -1666,7 +1670,7 @@ async function saveSettings(patch) {
     if (!f.name.trim()) return toast('Enter your business name.');
     try { new Intl.NumberFormat('en', { style: 'currency', currency: f.currency }); } catch { return toast(`“${f.currency}” isn’t a currency code. Use ISO codes like MVR, USD or EUR.`); }
     for (const k of ['taxRate', 'dueDays', 'validDays']) f[k] = Math.max(0, +f[k] || 0);
-    for (const k of ['approverName', 'approverContact']) f[k] = f[k].trim();
+    for (const k of ['approverName', 'approverContact', 'invoicePrefix', 'quotePrefix']) f[k] = f[k].trim();
     rec = { ...db.settings, ...f, ...vSettings.images() };
   }
   if (!await persist('settings', { ...rec, id: 'main' })) return;
@@ -1715,6 +1719,29 @@ function iosInstall() {
     ${steps}
     <p class="muted small" style="margin:0">Records stay on that iPhone or iPad. The Home Screen app keeps its own records, separate from Safari, so use <strong>Business settings → Download backup / Restore backup</strong> to bring records across.</p>`,
     { ok: 'Done', cancel: false, onSubmit: () => {} });
+}
+
+// Change the invoice or quotation prefix from the editor. Numbers already issued never change;
+// the document being created is renumbered only if its number is still the automatic one.
+function prefixDialog() {
+  const type = draft.type, key = prefixKey(type), word = docLabel(type).toLowerCase();
+  const isNew = !db.docs.some(x => x.id === draft.id), auto = isNew && draft.number === nextNumber(type);
+  modal(`${docLabel(type)} number prefix`, `
+    <label class="f">Prefix <span class="hint">Letters, numbers and separators, e.g. INV-, MGC/2026/</span>
+      <input name="prefix" maxlength="20" value="${esc(S()[key])}" autocomplete="off"></label>
+    <div class="muted small">Next ${word}: <strong style="color:var(--ink)" id="prefix-preview">${esc(nextNumber(type))}</strong></div>
+    <div class="muted small">${word[0].toUpperCase() + word.slice(1)}s you have already issued keep their numbers.</div>`, {
+    onSubmit: async f => {
+      const prefix = f.prefix.trim();
+      const rec = { ...db.settings, [key]: prefix };
+      if (!await persist('settings', { ...rec, id: 'main' })) return 'Could not save. Try again.';
+      db.settings = rec;
+      if (auto) { draft.number = nextNumber(type); $('#doc-number').value = draft.number; }
+      haptic('confirm');
+      toast(`New ${word}s will be numbered ${nextNumber(type)}, …`);
+    },
+  });
+  $('#dlg [name=prefix]').oninput = e => { $('#prefix-preview').textContent = nextNumber(type, e.target.value.trim()); };
 }
 
 function notFound() { main().innerHTML = empty('Not found', 'This record may have been deleted.', '<a class="btn" href="#/">Back to overview</a>'); }
@@ -1801,6 +1828,7 @@ document.addEventListener('click', async e => {
   if (act === 'theme') return setTheme(v);
   if (act === 'haptics') return setHaptics(v === 'on');
   if (act === 'more') return openSheet();
+  if (act === 'edit-prefix') return prefixDialog();
   if (act === 'ios-install') return iosInstall();
   if (act === 'theme-toggle') return setTheme(isDark() ? 'light' : 'dark');
   if (act === 'backup') {
